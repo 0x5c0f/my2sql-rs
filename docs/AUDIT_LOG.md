@@ -15,6 +15,7 @@
 | 2026-09-24 | my2sql-rs | Multi-crate (1 member) | 0 | 1 | 3 | 3 | 🟡 | 三次审计（HEAD 978854b，工作区干净）：G1 fmt 失败(tests/e2e.rs:611,643)为唯一 High；C1/C2 依证据下调 Medium（join 捕获线程 panic、output_dir.unwrap 有前置守卫）；G2/G3(364)/G4 绿 |
 | 2026-09-24 | my2sql-rs | Multi-crate (1 member) | 0 | 0 | 3 | 3 | 🟢 | 四次审计（HEAD eba3a68，工作区干净）：G1 修复并独立复验通过（`cargo fmt --check` 退出 0），G1–G4 全绿、G3 仍 364 tests；C1/C2 同严重度复报 Medium；G5 三条构建命令 + S5 未验证 |
 | 2026-12-20 | my2sql-rs | Multi-crate (1 member) | 0 | 0 | 4 | 3 | 🟢 | 五次审计（分支 fix/live-audit-p0，HEAD 59767c4，工作区干净）：G1–G3 全绿（368 passed / 0 failed / 15 ignored）；新增 G4 工具链漂移（本地 1.98 vs CI 1.96，无 rust-toolchain.toml）；G5 3 条构建未验证；C1/C2 维持 Medium 复报；C5（main.rs 64 行）/C9/S3 维持 Low；新增 OBS：1GiB 事件预分配面、README:153 仍写 949、e2e dry-run 用例恒绿早退 |
+| 2026-12-20 | my2sql-rs | Multi-crate (1 member) | 0 | 0 | 3 | 4 | 🟢 | 六次审计（分支 fix/live-audit-p0，HEAD 69aead3，工作区干净）：G1–G3 全绿（370 passed / 0 failed / 15 ignored）；G4 方向反转（本地 1.96 vs CI 改钐 1.98，fail）与 G5 3 条构建未验证维持 Medium；C1 由 20→17 处（3 处 lock unwrap 已闭）维持 Medium；C2 与 OBS-1/2/3 已收口（resolved）；C5/C9/S3 维持 Low；S5 本轮首次有证据：cargo audit 1 条 chrono unmaintained 警告（无修复版本）→ Low |
 
 ---
 
@@ -602,3 +603,59 @@ my2sql-rs v0.5.0 post-P6 delivery shows excellent code quality, comprehensive te
 - **`quality-scan.sh` 的 Windows 路径 JSON 转义缺陷：** `.\examples` / `.\tests` 等路径中的 `\e`、`\t` 使 352 条输出中 182 条不是严格 JSON；本轮用正则重解析行数并与 170 条可解析记录交叉核对，未漏计。
   下次在 Windows 上运行该脚本时，解析方应按非严格文本或修复脚本的转义处理，不能只 `json.loads`。
 - **单成员 workspace 的 `dep-check.sh` 直接报错（False Positive）：** `No crates/ directory found` 是脚本对 `crates/*` 布局的硬假设，不是依赖方向违规；`[workspace] members=["."]` 下按不适用处理，延续上轮口径。
+
+---
+
+## Findings (2026-12-20 — 六次审计：修复分支 `fix/live-audit-p0` 二次复验)
+
+**被审计树：** 分支 `fix/live-audit-p0`，HEAD `69aead3`（相对 `main` `651211c`：27 文件 +1171/−657），`git status` 干净。
+本轮为修复轮二次复验（在五次审计基线 `59767c4` 之上又收口一个提交 `69aead3`）：按同一 skill 复跑全部门禁与扫描。
+
+### 已复验（门禁 / 正向项）
+
+- **G1：** `cargo fmt --check` 退出 0。
+- **G2：** `cargo clippy --all-targets -- -D warnings` 退出 0（0 警告）。
+- **G3：** `cargo test --no-fail-fast` 退出 0，**370 passed / 0 failed / 15 ignored**（较上轮 368 新增 2 条：分块边界 + 截断大事件）。
+- **S1/S2/C10：** `rg -n "unsafe" src/` 零命中；无 S2 凭据字面量；`rg -n "TODO|FIXME|HACK" src/` 零命中。
+- **C7/C8：** 无 `anyhow`；存在 `#[cfg(test)]`（30 文件）与 `tests/`。
+- **B1：** `dep-check.sh` `status=pass`（单成员 workspace，无 crates/ 角色映射）。
+- **S5（本轮首次有证据）：** `cargo audit 0.23.0`（240 依赖）—— 0 漏洞公告，1 条 `unmaintained` 警告（chrono 0.4.46，RUSTSEC-2026-0543，无修复版本）。
+
+### Recurring Findings（同严重度复报，未升级）
+
+| ID | 状态 | 严重度 | 位置 | 说明 |
+|---|---|---|---|---|
+| C1 | RECURRING | Medium | `src/` 17 处 | 3 处 worker `lock().unwrap()` 已闭（`reverse.rs:96,105,118` 改 `unwrap_or_else(into_inner)`）；余 17 处为长度守卫转换（15 `try_into`）+ `pipeline/mod.rs:161`（`:153` 守卫）+ `metadata/store.rs:274`（`push` 后 find）。benches 4 / fuzz 1 不计 |
+| G4 | RECURRING | Medium | `.github/workflows/ci.yml` | 方向反转：本地 `rustc 1.96.0` vs CI 钉定 `1.98.0`（本轮分支改钉 1.98.0）；仓库无 `rust-toolchain.toml`；1.98 上的门禁结果待推送 CI 确认 |
+| G5 | RECURRING | Medium | `.github/workflows/ci.yml` | 3 条构建命令未本地执行：musl release、fuzz check、release 双目标矩阵 |
+| C5 | RECURRING | Low | `src/main.rs`（64 行） | 仍为纯装配；行数与上轮持平 |
+| C9 | RECURRING | Low | `src/main.rs:28,32,36,43,53,60`、`src/config.rs:332`、`src/pipeline/mod.rs:270,752` | 9 处真实命中属 CLI 输出契约（stdout 仅 SQL/dry-run JSON，诊断走 stderr，退出码 3）；`main.rs:17` 为注释误报 |
+| S3 | RECURRING | Low | 8 处 `tests/` + 2 处 `#[cfg(test)]` | 全为测试本地常量插值；生产不拼查询 SQL |
+
+### New Findings
+
+| ID | 状态 | 严重度 | 位置 | 说明 |
+|---|---|---|---|---|
+| S5 | NEW | Low | `Cargo.lock` chrono 0.4.46 | `cargo audit` 1 条 `unmaintained` 警告（RUSTSEC-2026-0543，无修复版本）；按 gotcha 读公告详情，非漏洞公告、无修复，故不按脚本默认 critical |
+
+### Resolved（对上轮 59767c4 基线的收口）
+
+| ID | 严重度 | 位置 | 说明 |
+|---|---|---|---|
+| C2 | — | `src/pipeline/mod.rs`、`src/repl/assembly.rs`、`src/output.rs` | 5 处运行期 `expect` 已改显式错误分支；剩余 4 处（`config.rs:299,302,316`、`output.rs:43`）属配置期/常量，按 gotcha 可接受 |
+| OBS-1 | — | `src/binlog/file_reader.rs:278-290` | 事件体改 64KiB 分块读入（不再按 header 一次性预分配）；新增 2 条回归测试（跨块边界、截断大事件） |
+| OBS-2 | — | `README.md:153` | 特性表改为「370 测试通过（公开仓库口径）」，与 §测试块一致 |
+| OBS-3 | — | `tests/e2e_drop_recovery.rs:394` | dry-run 用例改仓库 fixture 驱动 + 真值断言（不再硬编码 `/home/cxd` 路径早退） |
+
+### Gotcha Validation
+
+- **脚本严重度 ≠ 报告严重度（本轮 5 项按 gotcha 降级）：** `quality-scan.sh` 对 `unwrap()` 一律报 high、
+  对 `format!()` 一律报 high、对 `println!` 报 medium、对 30 行 main.rs 启发式报 high；
+  `security-scan.sh` 对任意 `RUSTSEC-` 一律报 critical。按 gotcha：守卫后 `try_into` → Medium；
+  bench/fuzz 非生产不计；测试内常量 SQL → Low；CLI 输出契约 → Low；`unmaintained` 警告非漏洞 → Low。
+- **`unmaintained` 不是漏洞：** `cargo audit` 原文 `Warning: unmaintained` / `No fixed upgrade is available!`
+  被 `security-scan.sh` 的 RUSTSEC 正则判为 critical。读公告详情后降为 Low —— 类似地，上轮 S5 因
+  cargo-audit 未装而 skipped，本轮已实际执行并记录。
+- **工具链漂移方向会反转：** 上轮 G4 是「本地 1.98 vs CI 1.96」，本轮分支把 CI 改钉 1.98 而本次审计环境
+  是 1.96 —— 同一 ID 同一严重度，方向相反。记录 `RECURRING`，不升级。
+- **`git status` 干净 = 审计未改源码：** 扫描只产生 `target/` 构建产物；报告与日志两个文件为本 skill 交付物。
