@@ -299,7 +299,11 @@ impl Writer {
         }
         let key = self.sink_key(g);
         self.ensure_sink(&key)?;
-        let sink = self.sinks.get_mut(&key).expect("just inserted/left in map");
+        let Some(sink) = self.sinks.get_mut(&key) else {
+            return Err(std::io::Error::other(
+                "internal: output sink missing right after ensure_sink",
+            ));
+        };
         if self.index {
             // stdout（Screen sink）无字节偏移概念：仅文件 sink 登记。
             if let Sink::File { written, .. } = sink {

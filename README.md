@@ -150,7 +150,7 @@ my2sql-rs repl \
 | **吞吐量** | 127.59 MiB/s @ threads=8 (criterion benchmark) |
 | **musl 性能** | 64.2 MiB/s @ threads=8 (经 mimalloc 优化) |
 | **兼容性** | MySQL 5.6/5.7/8.0/8.4 |
-| **测试覆盖** | 949 单元测试 + E2E 测试通过 |
+| **测试覆盖** | 370 测试通过（公开仓库口径，含单元 + 集成；见「测试结果」） |
 
 详细性能数据见 [docs/bench/p4b.md](docs/bench/p4b.md)。
 
@@ -514,9 +514,9 @@ make shadow-test
 ```
 
 测试结果（公开仓库口径，2026-12-20 实测）：
-- **单元测试**: 324 passed / 0 failed / 1 ignored；集成测试 44 passed / 0 failed / 14 ignored（合计 368 passed / 15 ignored）
+- **单元测试**: 326 passed / 0 failed / 1 ignored；集成测试 44 passed / 0 failed / 14 ignored（合计 370 passed / 15 ignored）
   - 说明：历史文档的「949」是作者本地完整环境（含 MySQL/Docker 仿真）的旧口径；公开仓库为适配 GitHub Actions 无 MySQL/Docker 环境精简了依赖外部环境的用例，请以实跑 `cargo test -- --list` 与 CI 为准。
-- **Clippy**: `cargo clippy --all-targets -- -D warnings` 零警告（rustc 1.98 实测；CI 钉 1.96）
+- **Clippy**: `cargo clippy --all-targets -- -D warnings` 零警告（rustc 1.98 实测；CI 钉 1.98.0）
 - **rustfmt**: `cargo fmt --check` 合规
 - **Fuzzing**: 既有 300s×2 记录见 docs；本次未重跑
 
