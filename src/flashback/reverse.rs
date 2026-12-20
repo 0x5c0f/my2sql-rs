@@ -93,7 +93,7 @@ pub fn run_files(
         );
         hs.push(std::thread::spawn(move || {
             loop {
-                let task = q.lock().unwrap().pop_front();
+                let task = q.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
                 let Some((tmp, out, blocks)) = task else {
                     break;
                 };
@@ -102,7 +102,7 @@ pub fn run_files(
                     continue;
                 }
                 if let Err(ioe) = reverse_file(&tmp, &out, &blocks, k, w.as_deref()) {
-                    *e.lock().unwrap() = Some(ioe);
+                    *e.lock().unwrap_or_else(|p| p.into_inner()) = Some(ioe);
                     return;
                 }
                 std::fs::remove_file(&tmp).ok();
@@ -115,7 +115,9 @@ pub fn run_files(
             join_err = Some(std::io::Error::other("reverse worker panicked"));
         }
     }
-    let stored = err.lock().unwrap().take();
+    // 锁临界区只有队列弹出/赋值，不存在持锁 panic 路径；若池中毒仍取回
+    // 内部数据（与 repl/assembly.rs 的 sink 锁同口径），不让二次 panic 吞错误。
+    let stored = err.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (stored, join_err) {
         (Some(e), _) => Err(e),
         (None, Some(e)) => Err(e),

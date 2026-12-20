@@ -610,7 +610,13 @@ pub(crate) fn run_repl_with(
                 Some(FailReport { kind, cause })
             }
         };
-        let rep = report.expect("上面 match 的非重连臂均已 break，此际必为 Some");
+        // 上面 match 的非重连臂均已 break，此际必为 Some；仍给显式错误
+        // 分支而非 expect，避免把内部不变量变成运行期 panic 面。
+        let Some(rep) = report else {
+            break Err(PipelineError::Config(
+                "internal: repl iteration ended without a failure report".into(),
+            ));
+        };
         // ── 终止面（spec §6：立即非零退出 + 可操作信息）──
         match rep.kind {
             FailKind::Purged => {

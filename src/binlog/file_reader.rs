@@ -275,11 +275,20 @@ impl<R: Read + Seek> EventSource for FileReader<R> {
                 return Ok(None);
             }
             // ---- body ----
+            // 分块读入：header 谎报巨形事件（上限 1GiB）时不在 fill 校验前
+            // 一次性 `vec![0u8; body_len]`，避免损坏/敌意文件触发大预分配
+            // 后才发现 EOF。真大事件按需增长，不改变合法输入行为。
+            const BODY_CHUNK: usize = 64 * 1024;
             let body_len = h.event_size as usize - EVENT_HEADER_SIZE;
-            let mut body = vec![0u8; body_len];
-            let n = self.fill(&mut body)?;
-            if n < body_len {
-                return Err(BinlogError::UnexpectedEof);
+            let mut body: Vec<u8> = Vec::with_capacity(body_len.min(BODY_CHUNK));
+            while body.len() < body_len {
+                let chunk = (body_len - body.len()).min(BODY_CHUNK);
+                let start = body.len();
+                body.resize(start + chunk, 0);
+                let n = self.fill(&mut body[start..])?;
+                if n < chunk {
+                    return Err(BinlogError::UnexpectedEof);
+                }
             }
             let t = h.event_type.0;
             if t == EventType::FORMAT_DESC {
@@ -778,6 +787,46 @@ mod tests {
             r.next(),
             Err(BinlogError::InvalidData(m)) if m.contains("valid range")
         ));
+    }
+
+    #[test]
+    fn body_larger_than_chunk_boundary_reads_intact() {
+        // OBS-1 修复回归：事件体按 64KiB 分块读入，跨块边界（非块对齐）的
+        // 合法大事件必须完整解出（分块不改变正常输入行为）。
+        let mut s = Synth::with_fde(false);
+        let sql = format!("SELECT '{}'", "x".repeat(150_000));
+        s.query("db1", &sql, 123);
+        let mut r = reader(&s, Filters::none());
+        let evs = collect(&mut r);
+        assert_eq!(evs.len(), 1);
+        match &evs[0].kind {
+            RawKind::Query(got) => assert_eq!(got, &sql),
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_large_body_reports_eof_in_chunks() {
+        // OBS-1：上限内（1GiB 内）的大事件头 + 截断文件仍须以 UnexpectedEof
+        // 报错；分块读入保证在首块即发现截断，不按 header 声称的长度整段预分配。
+        let mut bytes = b"\xfebin".to_vec();
+        let mut hb = Vec::new();
+        hb.extend_from_slice(&1u32.to_le_bytes()); // ts
+        hb.push(2); // QUERY
+        hb.extend_from_slice(&1u32.to_le_bytes()); // server_id
+        let declared = 256u32 * 1024 * 1024; // 256MiB，在 1GiB 上限之内
+        hb.extend_from_slice(&declared.to_le_bytes()); // event_size
+        hb.extend_from_slice(&declared.to_le_bytes()); // log_pos
+        hb.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&hb);
+        bytes.extend_from_slice(&[0u8; 100]); // 远不足声明的 body
+        let mut r = FileReader::new(
+            "mysql-bin.000001".into(),
+            Cursor::new(bytes),
+            Filters::none(),
+        )
+        .unwrap();
+        assert_eq!(r.next().unwrap_err(), BinlogError::UnexpectedEof);
     }
 
     #[test]

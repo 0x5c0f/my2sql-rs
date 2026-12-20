@@ -680,16 +680,19 @@ impl<'a> Runner<'a> {
         if self.ckpt_out.is_none() {
             return Ok(());
         }
-        while !self.ckpt_q.is_empty() {
+        while let Some(front) = self.ckpt_q.front() {
             let through = self.reorder.emitted_through();
-            if self.ckpt_q.front().expect("non-empty checked").0 > through {
+            if front.0 > through {
                 break;
             }
-            let (wm, binlog, pos, ts) = self.ckpt_q.pop_front().expect("front checked");
-            let path = self
-                .ckpt_out
-                .clone()
-                .expect("ckpt_q 仅在 ckpt_out=Some 时记录");
+            let Some((wm, binlog, pos, ts)) = self.ckpt_q.pop_front() else {
+                break;
+            };
+            let Some(path) = self.ckpt_out.clone() else {
+                return Err(PipelineError::Config(
+                    "internal: checkpoint recorded without ckpt_out".into(),
+                ));
+            };
             let w = match &mut self.emitter {
                 Emitter::Sql(w) => w,
                 _ => {

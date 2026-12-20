@@ -386,36 +386,31 @@ fn test_report_format_for_skip_events() {
 }
 
 /// Integration test: Dry-run produces correct summary format
+///
+/// 审计修复（OBS-3）：原用例硬编码作者本机 `/home/cxd/...` 路径，文件不存在即
+/// `return`（恒绿），`--dry-run` 实现之后也从未被真实断言。现改为仓库内
+/// fixture 驱动 + 断言具体字段值（不再依赖本机路径，不提前返回）。
 #[test]
 fn test_dryrun_summary_format() {
     use serde_json::Value;
 
-    let tmp_dir = std::env::temp_dir().join("my2sql-dryrun-test");
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).expect("Failed to create temp dir");
+    let fx = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/capture_8.0_rows");
+    let binlog = fx.join("binlog.000002");
+    let schema_file = fx.join("schema.json");
+    assert!(binlog.exists(), "fixture missing: {binlog:?}");
+    assert!(schema_file.exists(), "fixture missing: {schema_file:?}");
 
-    let binlog_dir = PathBuf::from("/home/cxd/Projects/aiediter/my2sql/data/8.0");
-
-    // Ensure schema file exists
-    let schema_file =
-        PathBuf::from("/home/cxd/Projects/aiediter/my2sql/tests/fixtures/schema.json");
-
-    if !schema_file.exists() {
-        eprintln!(
-            "Schema file not found at {:?}, skipping summary format test",
-            schema_file
-        );
-        return;
-    }
-
-    let snapshot = Command::new("cargo")
+    // 只覆盖 FULL-image 的 binlog.000002（000003 是 MINIMAL-image fixture，
+    // 按设计会被 PartialNotSupported 硬拒）；dry-run 不需要 --output-dir。
+    let snapshot = Command::new(env!("CARGO_BIN_EXE_my2sql-rs"))
         .args([
-            "run",
-            "--release",
-            "--",
             "flashback",
             "--binlog-dir",
-            binlog_dir.to_str().unwrap(),
+            fx.to_str().unwrap(),
+            "--start-file",
+            "binlog.000002",
+            "--stop-file",
+            "binlog.000002",
             "--schema-file",
             schema_file.to_str().unwrap(),
             "--dry-run",
@@ -423,39 +418,40 @@ fn test_dryrun_summary_format() {
         .output()
         .expect("Failed to run dry-run");
 
-    assert!(snapshot.status.success(), "Dry-run should succeed");
+    assert!(
+        snapshot.status.success(),
+        "Dry-run should succeed: {}",
+        String::from_utf8_lossy(&snapshot.stderr)
+    );
 
     let stdout = String::from_utf8_lossy(&snapshot.stdout);
-    let summary: Value = serde_json::from_str(&stdout).expect("Summary should be valid JSON");
+    let root: Value = serde_json::from_str(&stdout).expect("Summary should be valid JSON");
 
-    // Verify required fields exist
-    assert!(
-        summary.get("summary").is_some(),
-        "Summary should contain 'summary' field"
-    );
-    assert!(
-        summary.get("binlog_range").is_some(),
-        "Summary should contain 'binlog_range' field"
-    );
-    assert!(
-        summary.get("warnings").is_some(),
-        "Summary should contain 'warnings' field"
-    );
+    // 顶层三段：summary / binlog_range / warnings
+    let summary = root.get("summary").expect("'summary' field");
+    let range = root.get("binlog_range").expect("'binlog_range' field");
+    let warnings = root.get("warnings").expect("'warnings' field");
 
-    let summary_obj = summary.get("summary").unwrap();
-    assert!(
-        summary_obj.get("recovery_rate").is_some(),
-        "Summary should contain 'recovery_rate'"
-    );
-    assert!(
-        summary_obj.get("total_transactions").is_some(),
-        "Should count total transactions"
-    );
-    assert!(
-        summary_obj.get("skipped_events").is_some(),
-        "Should count skipped events"
-    );
+    assert!(warnings.as_array().expect("warnings array").is_empty());
+    assert_eq!(range["start_file"], "binlog.000002");
+    assert_eq!(range["end_file"], "binlog.000002");
+    assert!(range["end_pos"].as_u64().expect("end_pos") > 0);
 
-    // Cleanup
-    let _ = fs::remove_dir_all(&tmp_dir);
+    // 真实计数断言（非只查 key 是否存在）：fixture 1 条 INSERT + 1 条 UPDATE
+    assert_eq!(summary["events"], 2, "events: {summary}");
+    assert_eq!(summary["statements"], 2, "statements: {summary}");
+    assert_eq!(summary["errors"], 0, "errors: {summary}");
+    assert_eq!(summary["files"], 0, "dry-run writes no SQL files");
+    assert_eq!(summary["skipped_events"], 0, "skipped: {summary}");
+    let total = summary["total_transactions"].as_u64().expect("total");
+    let recoverable = summary["recoverable_transactions"]
+        .as_u64()
+        .expect("recoverable");
+    assert!(total >= 1, "total_transactions: {summary}");
+    assert_eq!(recoverable, total, "nothing skipped => fully recoverable");
+    assert_eq!(
+        summary["recovery_rate"].as_f64().expect("rate"),
+        100.0,
+        "recovery_rate: {summary}"
+    );
 }
