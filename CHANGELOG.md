@@ -2,6 +2,46 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.3] - 2026-12-20
+
+### 🔧 Live-Audit Remediation + Audit Closure
+
+### Fixed
+- **encode**: empty BLOB now emits `X''` instead of the invalid `0x` literal
+- **binlog**: single-event cap 4 MiB → 1 GiB (`max_log_event_size`); event bodies
+  read in 64 KiB chunks so a hostile/corrupt header cannot trigger a full-length
+  preallocation
+- **binlog**: TIMESTAMP zero value (sec=0) renders `0000-00-00 00:00:00` (was epoch
+  1970-01-01, which fails replay under strict sql_mode with ERROR 1292)
+- **binlog**: non-finite FLOAT/DOUBLE values rejected as InvalidData
+- **timezone**: `--time-zone` now applies to TIMESTAMP column values
+  (`decode_rows_tz` + `Job.tz_offset_secs`); DATETIME is unaffected
+- **dml**: FLOAT-column WHERE predicate uses widened exact f32→f64 decimal
+  (`0.10000000149011612`); no-key table recovery is no longer a silent no-op
+  (works on 5.6/5.7/8.0/8.4; `CAST AS FLOAT` is 8.0.17+ only)
+- **pipeline**: real `--dry-run` JSON summary (no `--output-dir` required);
+  `--report-file` appends (O_APPEND) with write/close errors propagated and
+  BAD_EVENT records; warn when threads > 64
+- **cli**: tracing and summaries moved to stderr so `--to-stdout` emits pure SQL;
+  exit code 3 when events/files were skipped (output incomplete)
+- **config**: `to-sql` accepts `--on-error stop`; `repl` rejects `--schema-file`;
+  reject reversed `--stop-file`/`--start-pos`; validate out-of-range start_pos
+- **output**: Windows-safe path sanitization (`?` → `_`, plus `< > : " | *`)
+- **quality**: worker mutex `lock().unwrap()` → `unwrap_or_else(into_inner)`;
+  5 runtime `expect()` → explicit error branches
+
+### Changed
+- **ci**: pinned rust toolchain 1.96.0 → 1.98.0 (matches verified environment)
+- **deps**: `cargo update` — mysql 28.0.2→28.0.4, serde_json 1.0.151→1.0.157,
+  clap 4.6.7→4.6.10, zstd/url/libz-sys/lru/rustix and transitive deps;
+  `cargo audit`: 0 vulnerabilities (1 unmaintained warning: chrono, no fix)
+
+### Verification
+- `cargo test`: 370 passed / 0 failed / 15 ignored (rustc 1.98.0)
+- MySQL 5.6.51 / 5.7.44 / 8.0.46 re-test: Stage A 11/11, Stage B 14×3,
+  Stage C 6×3, repl live-equivalence 3/3 — all PASS (docs/compat/matrix.md)
+- ai-dev-audit sixth pass: no Critical/High (docs/AUDIT_REPORT.md)
+
 ## [0.5.2-p7] - 2026-09-24
 
 ### 🎉 Released After P7 Comprehensive Retest (All Phases Verified ✅)
