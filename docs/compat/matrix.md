@@ -225,3 +225,83 @@ DDL 加列漂移；5.6/5.7 的 JSON 列以 LONGTEXT 替代、utf8mb4_general_ci�
 - 8.4 移除 `RESET MASTER` / `SHOW MASTER STATUS`（改 `RESET BINARY LOGS AND GTIDS` /
   `SHOW BINARY LOG STATUS`）；这是运维脚本差异，不影响本工具读取 binlog。
 - 5.6/5.7 无 JSON 类型、无 binlog_row_metadata 变量；8.0/8.4 的 TABLE_MAP 走 optional metadata TLV（已消费）。
+
+---
+
+## 2026-12-20 复测（HEAD `69aead3`，rustc 1.98.0，三版本 5.6/5.7/8.0）
+
+触发：审计收口提交 `69aead3`（事件体 64KiB 分块读、worker 锁/`expect` 收口、Cargo.lock 105 包升级、
+CI 工具链 1.96→1.98）之后对 5.6/5.7/8.0 做整轮真机复验（8.4 本轮未纳入）。
+执行：三个子代理按版本并行跑 `tools/run-difftest.sh` 逐用例；repl 族串行 `REPL_ONLY=1 VERSIONS=<v>`。
+镜像：mysql:5.6.51 / 5.7.44 / 8.0.46（本地 docker，无需联网）；本地 `rustc 1.98.0`（与 CI 钉定一致）。
+原始结果（`out/` 已 gitignore）：`out/qa/<ver>.tsv`、`out/qa/<ver>/<case>.log`、`out/qa/<ver>/stageb.tsv`、
+`out/qa/repl.tsv`、`out/compat-repl-<ver>.log`。
+
+### Stage A — 标准兼容矩阵（与 `make compat` 同口径）
+
+| 版本 | 用例 | 结果 |
+|---|---|---|
+| 5.6 | 5.6-default（CRC32） | PASS `groups A=19 B=19 aligned=19 green=19 red=0` |
+| 5.6 | 5.6-none（`--binlog-checksum=none`） | PASS groups 19/19 |
+| 5.6 | 5.6-v1rows（`--log-bin-use-v1-row-events=1`，事件普查硬门） | PASS groups 19/19；`rows-V1 (W/U/D) = 10/6/3`、`rows-V2 = 0/0/0` |
+| 5.6 | flashback-5.6（rollback） | PASS groups 19/19 |
+| 5.6 | stats-5.6 | PASS `stats smoke: report total=32 to-sql DML lines=32` |
+| 5.7 | 5.7-default / 5.7-none / flashback-5.7 | PASS ×3，groups 21/21；checksum NONE 路径通过；stats 按 spec §3.6 不跑 |
+| 8.0 | 8.0-default / flashback-8.0 / stats-8.0 | PASS ×3，groups 21/21；`stats smoke: report total=36 to-sql DML lines=36` |
+
+所有 to-sql / flashback 用例均含离线 schema 回放（`--schema-file` 与在线输出逐字节一致）与 comparator selftest 9/9。
+
+### repl 族（live vs file-mode 同窗逐字节等价，无 Go 裁判 spec §8）
+
+| 版本 | 结果 |
+|---|---|
+| 5.6 | PASS `files=2 bytes=158026` events=460 statements=1334 errors=0 |
+| 5.7 | PASS `files=2 bytes=119648` events=350 statements=1015 errors=0 |
+| 8.0 | PASS `files=2 bytes=150492` events=439 statements=1275 errors=0 |
+
+### Stage B — 分支新行为定向回归（14 项，三版本全 PASS）
+
+场景：每版本新建临时容器（不挂 `data/`），S1 基线 → FLUSH → S1→S2 DML（空 BLOB、TIMESTAMP 零值、
+5MB LONGBLOB、无键 FLOAT 表、ROLLBACK）→ FLUSH → 再 `ALTER` 加列 + INSERT（DDL 漂移）。
+
+| 检查 | 内容 | 5.6 | 5.7 | 8.0 |
+|---|---|---|---|---|
+| B0 / B0b | to-sql / flashback 在 S1→S2 区间 exit 0 | PASS | PASS | PASS |
+| B4a | 空 BLOB 输出 `X''` | PASS | PASS | PASS |
+| B4b | TIMESTAMP 零值 → `0000-00-00 00:00:00` | PASS | PASS | PASS |
+| B4c | 无键 FLOAT 表回滚 WHERE 用放宽精确字面量 `0.10000000149011612` | PASS | PASS | PASS |
+| B5 | 5MB 单行 LONGBLOB 解码（超旧 4MiB 上限；1GiB 上限 + 64KiB 分块读） | PASS | PASS | PASS |
+| B3 | `--time-zone +08:00` vs `+00:00`：TIMESTAMP 10:00→18:00，DATETIME 11:00 不变 | PASS | PASS | PASS |
+| B2a | `--to-stdout` 的 stdout 仅 SQL，摘要/告警走 stderr | PASS | PASS | PASS |
+| B2b | 截断 binlog（skip-bad-event）→ 退出码 3 | PASS | PASS | PASS |
+| B1 | `flashback --dry-run`（无 `--output-dir`）stdout 真实 JSON（recovery_rate=100.0，total=4，skipped=0） | PASS | PASS | PASS |
+| B6a | to-sql 正向重放 == S2 行快照（逐字节） | PASS | PASS | PASS |
+| B6b | flashback 降序重放 == S1 行快照 | PASS | PASS | PASS |
+| B8 | DDL 加列漂移后仍解码（ALTER + 后续 INSERT）exit 0 | PASS | PASS | PASS |
+| B7 | `--report-file` 连续两次运行追加不覆盖（n1=10 → n2=20） | PASS | PASS | PASS |
+
+### 与上一次真机记录（本节上方 2026-12-20 四版本复验 @`59767c4`）的对照
+
+- 结果逐项一致：5.6 19 组 / 5.7·8.0 21 组、V1 事件普查 10/6/3、stats 32·36、repl 逐字节等价。
+- 本轮新增覆盖：64KiB 分块读（B5：5MB 行事件在旧 4MiB 上限外仍完整解码）、worker 锁/`expect` 收口、
+  依赖升级（Cargo.lock 105 包）均未引入回归；退出码 3、stdout/stderr 分离、report 追加、
+  正向+回滚重放快照一致均三版本实证。
+- 版本差异要点同上一节：FDE 结束位点按版本不同（脚本动态取位点）、`CAST(expr AS FLOAT)` 仅 8.0.17+、
+  5.6/5.7 无 JSON 类型；本轮 5.6/5.7 显式 `binlog_checksum=NONE` 与 5.6 V1 rows 路径均复验通过。
+
+### Stage C — 真实业务场景测试（README/USE_CASES 抽样，三版本全 PASS）
+
+数据的真实性说明：Stage A 的 `gen-data*.sql` 是类型矩阵（合成数据）、Stage B 是脚本构造的边界场景；
+Stage C 用 **真实业务形态库** `shop`（users / products / orders / order_items 四表、中文数据、
+DECIMAL/TIMESTAMP/UNIQUE KEY、多行订单明细）跑 README 场景 1/2/3/5 的真实操作序列：
+基线数据 → 业务时段（改用户邮箱+升 vip、改订单金额/状态、下新订单、回滚事务）→ 误删
+（`DELETE users.id=5` 与 `DELETE order_items.id=3`）→ `ALTER orders ADD remark` 加列 + 新订单。
+
+| 检查 | 场景（README） | 断言 | 5.6 | 5.7 | 8.0 |
+|---|---|---|---|---|---|
+| C1 | 误删恢复（场景 1） | `flashback` 回滚 SQL 应用后全库 `mysqldump` == 删除前逐字节；`--dry-run` `recovery_rate=100.0` | PASS | PASS | PASS |
+| C2a | 时段审计（场景 2） | `--start-datetime/--stop-datetime --db shop --table shop.orders --dml update,delete` → 仅 1 条 UPDATE(id=1004)，0 INSERT/DELETE | PASS | PASS | PASS |
+| C2b | 时段审计 stats（场景 2） | `binlog_status.txt`：orders ins/upd/del = 1/1/0，users = 0/1/0 | PASS | PASS | PASS |
+| C3 | 迁移导出（场景 3） | `--dml insert --table shop.products --to-stdout`（5 条）→ 导入 `shop_new` 后与源表 dump 逐字节一致 | PASS | PASS | PASS |
+| C4 | 离线分析（场景 5） | `--schema-dump` 导出 → `--schema-file` 无库解码，与在线产物 `diff -r` 一致 | PASS | PASS | PASS |
+| C5 | DDL 演进 | `ALTER orders ADD remark` 后新订单（id=1008 / 「加急发货」）正常解码，exit 0 | PASS | PASS | PASS |
