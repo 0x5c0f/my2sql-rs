@@ -14,6 +14,7 @@
 | 2026-09-24 | my2sql-rs | Multi-crate (1 member) | 0 | 2 | 1 | 3 | 🟡 | 二次审计：G3 恢复(364 tests)，MIGRATE-1 因 workspace 存在而 resolved；C1/C2 生产 panic 路径保留 High；S3/C9 重分类 Low |
 | 2026-09-24 | my2sql-rs | Multi-crate (1 member) | 0 | 1 | 3 | 3 | 🟡 | 三次审计（HEAD 978854b，工作区干净）：G1 fmt 失败(tests/e2e.rs:611,643)为唯一 High；C1/C2 依证据下调 Medium（join 捕获线程 panic、output_dir.unwrap 有前置守卫）；G2/G3(364)/G4 绿 |
 | 2026-09-24 | my2sql-rs | Multi-crate (1 member) | 0 | 0 | 3 | 3 | 🟢 | 四次审计（HEAD eba3a68，工作区干净）：G1 修复并独立复验通过（`cargo fmt --check` 退出 0），G1–G4 全绿、G3 仍 364 tests；C1/C2 同严重度复报 Medium；G5 三条构建命令 + S5 未验证 |
+| 2026-12-20 | my2sql-rs | Multi-crate (1 member) | 0 | 0 | 4 | 3 | 🟢 | 五次审计（分支 fix/live-audit-p0，HEAD 59767c4，工作区干净）：G1–G3 全绿（368 passed / 0 failed / 15 ignored）；新增 G4 工具链漂移（本地 1.98 vs CI 1.96，无 rust-toolchain.toml）；G5 3 条构建未验证；C1/C2 维持 Medium 复报；C5（main.rs 64 行）/C9/S3 维持 Low；新增 OBS：1GiB 事件预分配面、README:153 仍写 949、e2e dry-run 用例恒绿早退 |
 
 ---
 
@@ -551,3 +552,53 @@ my2sql-rs v0.5.0 post-P6 delivery shows excellent code quality, comprehensive te
   教训：修复提交只会**声称**门禁恢复；审计仍须亲自跑同一命令，且提交信息通常不覆盖 CI 中未本地复现的构建命令（本例 3 条）。
 - **格式化修复触碰真件测试输入时必须复验 G3：** `tests/e2e.rs` 的数组换行改动看似纯空白，但该文件同时是 3 个 `real_capture_flashback_*` e2e 的入参载体。
   本轮 G3 复跑确认 364 通过；若只看 G1 转绿就宣布关闭，会把「格式化改动是否动到测试语义」这一问题留在未验证状态。
+
+---
+
+## Findings (2026-12-20 — 五次审计：修复分支 `fix/live-audit-p0` 复验)
+
+**被审计树：** 分支 `fix/live-audit-p0`，HEAD `59767c4`（相对 `main` `651211c`：20 文件 +525/−155），`git status` 干净。
+本轮为修复轮（真机阻断 + 契约修复 + 四版本兼容），审计按同一 skill 对修复后的分支复跑全部门禁与扫描。
+
+### 已复验（门禁 / 正向项）
+
+- **G1：** `cargo fmt --check` 退出 0。
+- **G2：** `cargo clippy --all-targets -- -D warnings` 退出 0（0 警告；顺带修复旧 1.98 下 2 条 lint）。
+- **G3：** `cargo test --no-fail-fast` 退出 0，**368 passed / 0 failed / 15 ignored**（324 单元 + 44 集成；较上轮 364 新增 4 条：tz 解码、FLOAT 定位、repl schema 拒、零时间戳/空 BLOB 断言更新）。
+- **S1/S2/S7：** `src/` 无 `unsafe`、无硬编码凭据、`cargo check` 通过。
+- **C7/C8/C10：** 无 `anyhow`；测试存在且通过；`src/` 无 TODO/FIXME/HACK。
+
+### Recurring Findings（同严重度复报，未升级）
+
+| ID | 状态 | 严重度 | 位置 | 说明 |
+|---|---|---|---|---|
+| C1 | RECURRING | Medium | `src/flashback/reverse.rs:96,105,118` | 3 处工作线程 `lock().unwrap()`；`h.join()` 收集 `is_err()`、锁临界区无 panic 路径（依据同前两轮）；`src/` 其余 17 处为长度守卫转换/不变量。`quality-scan` 在 `src/` 共报 20 处 C1 |
+| C2 | RECURRING | Medium | `src/pipeline/mod.rs:685,688,692`、`src/repl/assembly.rs:613`、`src/output.rs:302` | 5 处运行期 `expect` 为同函数不变量；`config.rs:299,302,316` 属配置期（可接受）、`output.rs:43` 恒有效 |
+| G5 | RECURRING | Medium | `.github/workflows/ci.yml`、`release.yml` | musl release、fuzz check、release 双构建 3 条命令仍未本地执行 |
+| C5 | RECURRING | Low | `src/main.rs` | 46 → **64 行**（退出码 3 策略、stderr 摘要、注释）；仍为纯装配，无业务逻辑 |
+| C9 | RECURRING | Low | `src/main.rs:28,32,36,43,53,60`、`src/config.rs:332`、`src/pipeline/mod.rs:270,749` | 9 处 CLI 输出契约（stdout 仅 SQL/JSON，诊断走 stderr），非调试残留 |
+| S3 | RECURRING | Low | `tests/e2e_drop_recovery.rs:274`、`src/pipeline/mod.rs:1473`（`#[cfg(test)]`）等 9 处 | 全在测试代码、插值为本地常量；生产不拼查询 SQL |
+
+### New Findings
+
+| ID | 状态 | 严重度 | 位置 | 说明 |
+|---|---|---|---|---|
+| G4 | NEW | Medium | `.github/workflows/ci.yml` + 根目录 | 本地 `rustc 1.98.0` vs CI 钉定 `1.96.0`，仓库无 `rust-toolchain.toml`；本轮 fmt/clippy/test 仅在 1.98 下验证，CI 结果待推送确认 |
+
+### New Observations（无 CHECK-ID）
+
+| ID | 严重度 | 位置 | 说明 |
+|---|---|---|---|
+| OBS-1 | Medium | `src/binlog/file_reader.rs:278-279` | `MAX_EVENT_SIZE` 由 4MiB 提至 1GiB 后，损坏/敌意 header 可在 `fill` 校验之前触发 `vec![0u8; ~1GiB]` 预分配（可被 `UnexpectedEof` 收尾）。建议分配前按文件剩余字节/分块校验 |
+| OBS-2 | Low | `README.md:153` | 特性表仍写「949 单元测试 + E2E 测试通过」；§测试块本次已改为 368 passed / 15 ignored 并注明 949 旧口径，文档内两处不一致 |
+| OBS-3 | Low | `tests/e2e_drop_recovery.rs:397-409` | `test_dryrun_summary_format` 仍硬编码 `/home/cxd/...`，文件不存在即 `return`（恒绿）；`--dry-run` 已真实实现，建议改仓库内 fixture 断言 JSON 字段 |
+
+### Gotcha Validation
+
+- **`MAX_EVENT_SIZE` 放大是审计脚本看不见的副作用（OBS-1）：** 本轮把 4MiB 探针上限改 1GiB 是为了不再拒收合法 5MiB 行事件（MySQL `max_log_event_size` 口径），但脚本类检查（C/S 系列）不度量「分配前是否校验剩余字节」。
+  `file_reader.rs:278-279` 在 `fill` 之前 `vec![0u8; body_len]`，旧上限下最大 4MiB，新上限下可到 ~1GiB —— 以后调整资源上限的修复必须同步审阅「上限 × 先分配后校验」组合。
+- **门禁工具链漂移必须显式降级为 warn（G4）：** 上一轮 G4 通过基于 `rustc 1.96.0`；当前本机为 `1.98.0`（与 CI 钉定不一致）且无 `rust-toolchain.toml`。
+  不能把「本机 clippy/test 绿」等同于「CI 钉定工具链绿」；本轮 1.98 下修复了 2 条新 lint，1.96 是否无警告仍待 CI 实证。
+- **`quality-scan.sh` 的 Windows 路径 JSON 转义缺陷：** `.\examples` / `.\tests` 等路径中的 `\e`、`\t` 使 352 条输出中 182 条不是严格 JSON；本轮用正则重解析行数并与 170 条可解析记录交叉核对，未漏计。
+  下次在 Windows 上运行该脚本时，解析方应按非严格文本或修复脚本的转义处理，不能只 `json.loads`。
+- **单成员 workspace 的 `dep-check.sh` 直接报错（False Positive）：** `No crates/ directory found` 是脚本对 `crates/*` 布局的硬假设，不是依赖方向违规；`[workspace] members=["."]` 下按不适用处理，延续上轮口径。
