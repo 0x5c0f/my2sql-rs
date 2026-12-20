@@ -56,8 +56,12 @@ pub struct EventHeader {
     pub flags: u16,
 }
 
-/// 最大事件大小限制（4MB），用于防止 DoS 攻击（MySQL 官方限制）
-const MAX_EVENT_SIZE: u32 = 4 * 1024 * 1024;
+/// 单事件大小上限（1 GiB，MySQL `max_log_event_size` 默认）。
+///
+/// 旧值 4 MiB 误认作官方限制：`binlog_row_event_max_size`（默认 8 KiB）是
+/// **soft limit**，单行无法再切分时事件可合法超过它；合法 5 MiB LONGBLOB 行事件
+/// 曾被这条上限整文件拒收。保持统一于 `file_reader::MAX_EVENT_SIZE`。
+pub const MAX_EVENT_SIZE: u32 = 1 << 30;
 
 /// 从 `buf` 前 19 字节解析公共头；`buf.len() < 19` 时报 [`BinlogError::TooShort`]。
 pub fn parse_header(buf: &[u8]) -> Result<EventHeader, BinlogError> {
@@ -200,10 +204,13 @@ mod tests {
 
     #[test]
     fn event_size_too_large_is_rejected() {
-        // MAX_EVENT_SIZE=4MB 防护 DoS 攻击
+        // MAX_EVENT_SIZE=1GiB（MySQL max_log_event_size）；超过上限的头部拒绝
         let mut b = known_header_bytes();
         b[9..13].copy_from_slice(&(MAX_EVENT_SIZE + 1).to_le_bytes());
         assert!(matches!(parse_header(&b), Err(BinlogError::InvalidData(_))));
+        // 合法大行事件（5 MiB LONGBLOB 单行）必须放行
+        b[9..13].copy_from_slice(&(5 * 1024 * 1024u32).to_le_bytes());
+        assert!(parse_header(&b).is_ok());
     }
 
     #[test]

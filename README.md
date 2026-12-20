@@ -513,11 +513,12 @@ make fuzz-min
 make shadow-test
 ```
 
-测试结果：
-- **单元测试**: 949 passed / 0 failed
-- **Clippy**: 零警告
-- **rustfmt**: 格式化合规
-- **Fuzzing**: 300s×2 真跑 0 crash
+测试结果（公开仓库口径，2026-12-20 实测）：
+- **单元测试**: 324 passed / 0 failed / 1 ignored；集成测试 44 passed / 0 failed / 14 ignored（合计 368 passed / 15 ignored）
+  - 说明：历史文档的「949」是作者本地完整环境（含 MySQL/Docker 仿真）的旧口径；公开仓库为适配 GitHub Actions 无 MySQL/Docker 环境精简了依赖外部环境的用例，请以实跑 `cargo test -- --list` 与 CI 为准。
+- **Clippy**: `cargo clippy --all-targets -- -D warnings` 零警告（rustc 1.98 实测；CI 钉 1.96）
+- **rustfmt**: `cargo fmt --check` 合规
+- **Fuzzing**: 既有 300s×2 记录见 docs；本次未重跑
 
 ## 📖 文档资源
 

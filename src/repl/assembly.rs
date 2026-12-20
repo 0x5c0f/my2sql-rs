@@ -837,7 +837,6 @@ mod repl_tests {
     /// repl 子命令 Config（validate_repl 全过；输出 (dir, out_dir, cfg)）。
     fn repl_cfg(extra: &[&str]) -> (PathBuf, PathBuf, Config) {
         let dir = tmpdir("cfg");
-        let schema = schema_file(&dir);
         let out = dir.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let mut argv: Vec<String> = vec![
@@ -849,8 +848,6 @@ mod repl_tests {
             "mysql://root@127.0.0.1:1".into(),
             "--server-id".into(),
             "77".into(),
-            "--schema-file".into(),
-            schema.to_str().unwrap().into(),
             "--output-dir".into(),
             out.to_str().unwrap().into(),
             "--threads".into(),

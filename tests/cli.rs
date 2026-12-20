@@ -160,9 +160,9 @@ fn repl_valid_args_dispatch_to_real_run_repl_exit_1() {
 }
 
 #[test]
-fn to_sql_rejects_on_error_stop() {
-    // P2 T5 review 裁定：to-sql 恒 best-effort，stop 无消费 → validate 期
-    // 拒绝并走 exit(2) 统一错误出口（不静默受理）。
+fn to_sql_accepts_on_error_stop() {
+    // 审计修复：to-sql 现真实消费 `--on-error stop`（不再 validate 期拒绝）；
+    // 参数合法 → 进入运行期（此处 schema-file 不存在 → 硬错 exit 1，而非 exit 2）。
     let out = bin()
         .args([
             "to-sql",
@@ -170,40 +170,35 @@ fn to_sql_rejects_on_error_stop() {
             "/tmp",
             "--start-file",
             "f",
-            "--uri",
-            "mysql://x@y",
+            "--schema-file",
+            "/nonexistent-my2sql-schema.json",
             "--on-error",
             "stop",
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("stop"), "{err}");
-    // P2 T9 措辞收口：旗标只存在于 to-sql/flashback 两处（stats 无 `--on-error`），
-    // 故错误串必须点名 **flashback-only**，不得写 "flashback/stats"。
-    assert!(err.contains("flashback-only"), "{err}");
-    assert!(!err.contains("stats"), "{err}");
+    assert!(!err.contains("flashback-only"), "stop 不再被拒绝: {err}");
+}
 
-    // 顺序钉桩（T9 复审要求入账）：`--on-error stop` 的拒绝发生在 build_common
-    // 之前 → 同时缺 schema 源时，用户先看到 on-error 那条，而非 schema 报错。
+#[test]
+fn to_sql_rejects_reversed_stop_file() {
     let out = bin()
         .args([
             "to-sql",
             "--binlog-dir",
             "/tmp",
             "--start-file",
-            "f",
-            "--on-error",
-            "stop",
+            "mysql-bin.000005",
+            "--stop-file",
+            "mysql-bin.000002",
+            "--schema-file",
+            "/nonexistent-my2sql-schema.json",
         ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("flashback-only"), "{err}");
-    assert!(
-        !err.contains("schema source"),
-        "--on-error 拒绝应早于 build_common: {err}"
-    );
+    assert!(err.contains("stop_file"), "{err}");
 }

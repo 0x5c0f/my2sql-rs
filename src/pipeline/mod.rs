@@ -61,6 +61,11 @@ pub struct RunSummary {
 }
 
 impl RunSummary {
+    /// 产出是否不完整（有逐事件跳过或整文件跳过）：调用方据此给非零退出码。
+    pub fn is_incomplete(&self) -> bool {
+        self.errors > 0 || self.skipped_files_by_error > 0
+    }
+
     /// 前缀参数化摘要行（P2 T5）：`Display` 固定 `"to-sql done"`（P1 文案
     /// 不得变），flashback 路径由 main 传 `"flashback done"`。
     pub fn display_with(&self, prefix: &str) -> String {
@@ -82,15 +87,21 @@ impl std::fmt::Display for RunSummary {
 /// `Stats`（P2 T4）不落 .sql，事件流入 `Aggregator`（报表文件自建即写头行）。
 pub(crate) enum Emitter {
     Sql(Writer),
-    Flash { tmp: Writer },
+    Flash {
+        tmp: Writer,
+    },
     Stats(crate::stats::Aggregator),
+    /// `flashback --dry-run`：只计数不落盘（无 SQL 产物、无 checkpoint）
+    Dry,
 }
 
 /// 表结构来源分派（run_to_sql / run_flashback 共用）。
 pub(crate) fn open_store(cfg: &Config) -> Result<SchemaStore, PipelineError> {
+    // 在线 schema 优先：repl 恒走此臂（validate_repl 拒 --schema-file）；
+    // 两源同给时不得让离线快照静默覆盖在线源（旧行为：离线先匹配 → 列漂移）。
     Ok(match (&cfg.schema_file, &cfg.uri) {
-        (Some(p), _) => SchemaStore::offline(p)?,
-        (None, Some(uri)) => SchemaStore::online(uri)?,
+        (_, Some(uri)) => SchemaStore::online(uri)?,
+        (Some(p), None) => SchemaStore::offline(p)?,
         (None, None) => unreachable!("Config::validate_* 已拦双缺"),
     })
 }
@@ -135,24 +146,14 @@ pub fn run_to_sql(cfg: &Config) -> Result<RunSummary, PipelineError> {
 /// 任何 Err（stop 哨兵/源级/写盘/逆序 IO）返回前清光 tmp 与半成品 final
 /// （宁缺毋漏，spec §3.2）。
 pub fn run_flashback(cfg: &Config) -> Result<RunSummary, PipelineError> {
+    // dry-run：真实遍历计数，输出 JSON 摘要（不需 --output-dir、不写任何 SQL）
+    if cfg.dry_run {
+        return run_flashback_dry(cfg);
+    }
     if cfg.output_dir.is_none() {
         return Err(PipelineError::Config(
             "flashback requires --output-dir (reverse pass needs files on disk)".into(),
         ));
-    }
-
-    // 🔴 B010 修复：检查 dry-run 模式（P6 T2）
-    if cfg.dry_run {
-        // Dry-run 模式：不生成 SQL，只统计回滚率
-        let dummy_summary = RunSummary {
-            events: 0,     // 待实现：需要读取 binlog 计数
-            statements: 0, // 待实现
-            errors: 0,
-            files: 0,
-            skipped_files_by_error: 0,
-        };
-        println!("{}", dummy_summary.display_with("flashback dry-run"));
-        return Ok(dummy_summary);
     }
 
     let store = open_store(cfg)?;
@@ -185,9 +186,9 @@ pub fn run_flashback(cfg: &Config) -> Result<RunSummary, PipelineError> {
     match st.run_flash() {
         Ok((mut summary, files)) => {
             summary.files = files;
-            // P6 T1: Close report writer on success
+            // P6 T1: Close report writer on success（写/刷失败必须上抛，不得静默丢审计轨迹）
             if let Some(ref mut rw) = st.report_writer {
-                let _ = rw.close();
+                rw.close()?;
             }
             // --schema-dump：与 run_to_sql 同款装配层收口（P2 T7 补消费——
             // flashback 参数面与 to-sql 同构，旗标不得挂空）
@@ -204,6 +205,74 @@ pub fn run_flashback(cfg: &Config) -> Result<RunSummary, PipelineError> {
             Err(e)
         }
     }
+}
+
+/// `flashback --dry-run`：真实遍历 binlog 计数（不落任何 SQL/tmp 文件，无需
+/// `--output-dir`），stdout 输出 JSON 摘要；recovery_rate =
+/// recoverable_transactions / total_transactions × 100。
+fn run_flashback_dry(cfg: &Config) -> Result<RunSummary, PipelineError> {
+    let store = open_store(cfg)?;
+    let mut st = Runner::new(
+        cfg,
+        Filters::from_config(cfg),
+        store,
+        DmlBuilder::flashback(SqlOpts::from_config(cfg)),
+        Emitter::Dry,
+    );
+    st.run_pump()?;
+    let sum = st.summary;
+    let total = st.dry_committed_trx;
+    let skipped = sum.errors + sum.skipped_files_by_error as u64;
+    let recoverable = if skipped == 0 {
+        total
+    } else {
+        total.saturating_sub(skipped.min(total))
+    };
+    let rate = if total == 0 {
+        if skipped == 0 { 100.0 } else { 0.0 }
+    } else {
+        ((recoverable as f64 / total as f64) * 10_000.0).round() / 100.0
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    if sum.skipped_files_by_error > 0 {
+        warnings.push(format!(
+            "{} binlog file(s) skipped due to file-level errors",
+            sum.skipped_files_by_error
+        ));
+    }
+    if sum.errors > 0 {
+        warnings.push(format!("{} event(s) skipped during decode", sum.errors));
+    }
+    let (end_file, end_pos) = st
+        .dry_last
+        .clone()
+        .unwrap_or_else(|| (cfg.start_file.clone(), cfg.start_pos));
+    let json = serde_json::json!({
+        "summary": {
+            "recovery_rate": rate,
+            "total_transactions": total,
+            "recoverable_transactions": recoverable,
+            "skipped_events": skipped,
+            "estimated_rows_affected": sum.statements,
+            "events": sum.events,
+            "statements": sum.statements,
+            "errors": sum.errors,
+            "files": 0
+        },
+        "binlog_range": {
+            "start_file": cfg.start_file,
+            "start_pos": cfg.start_pos,
+            "end_file": end_file,
+            "end_pos": end_pos
+        },
+        "warnings": warnings
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json)
+            .map_err(|e| PipelineError::Config(format!("dry-run json: {e}")))?
+    );
+    Ok(sum)
 }
 
 /// P2 T4 stats 摘要：`summary` 复用 RunSummary（events = rows+标记派发数，
@@ -309,6 +378,10 @@ pub(crate) struct Runner<'a> {
     /// 水位落盘目标（None = 水位机制未启用——file 形态与无 resume 的
     /// repl 预演形态均不记录、不写档）。
     ckpt_out: Option<PathBuf>,
+    /// `--dry-run` 提交事务计数
+    dry_committed_trx: u64,
+    /// `--dry-run` 最后事件 (binlog, end_pos)
+    dry_last: Option<(String, u32)>,
 }
 
 impl<'a> Runner<'a> {
@@ -330,11 +403,21 @@ impl<'a> Runner<'a> {
             reorder: Reorder::new(),
             summary: RunSummary::default(),
             tmap: HashMap::new(),
-            threads: cfg.threads.clamp(1, 64),
+            threads: if cfg.threads > 64 {
+                tracing::warn!(
+                    "--threads {} exceeds supported maximum 64; clamped to 64",
+                    cfg.threads
+                );
+                64
+            } else {
+                cfg.threads.max(1)
+            },
             ddl: Vec::new(),
             report_writer: None,
             ckpt_q: VecDeque::new(),
             ckpt_out: None,
+            dry_committed_trx: 0,
+            dry_last: None,
         }
     }
 
@@ -350,16 +433,19 @@ impl<'a> Runner<'a> {
     /// 其余（Sql/Flash）走既有 SQL 组路径（`Out::Sql` 包装，字节不变）。
     fn out_mode(&self) -> OutMode {
         match &self.emitter {
-            Emitter::Stats(_) => OutMode::Stats,
+            Emitter::Stats(_) | Emitter::Dry => OutMode::Stats,
             _ => OutMode::Sql,
         }
     }
 
-    /// `--on-error stop` 生效形态：flashback 与 stats（P2 T4 裁定：stats
-    /// 默认 skip 由 T5 `validate_stats` 决定，本层只认显式 Stop）；
-    /// to-sql 恒 robust-continue，P1 字节面由 e2e 守卫。
+    fn is_dry(&self) -> bool {
+        matches!(self.emitter, Emitter::Dry)
+    }
+
+    /// `--on-error stop` 生效形态：flashback/to-sql 显式选择 stop 或 stats
+    /// 程序化设置 Stop 时生效（默认各自为 SkipBadEvent，保持 robust-continue）。
     fn stop_on_error(&self) -> bool {
-        (self.is_flash() || self.is_stats()) && self.cfg.on_error == OnError::Stop
+        self.cfg.on_error == OnError::Stop
     }
 
     fn dump_schema(&self, path: &std::path::Path) -> Result<(), PipelineError> {
@@ -422,6 +508,17 @@ impl<'a> Runner<'a> {
                     );
                     self.summary.errors += 1;
                     self.summary.skipped_files_by_error += 1;
+                    // 审计轨迹：整文件跳过写入 --report-file（type=BAD_EVENT）
+                    if let Some(ref mut rw) = self.report_writer {
+                        let skip_event = crate::flashback::report::SkipEvent {
+                            timestamp: String::new(),
+                            binlog: name.clone(),
+                            position: 0,
+                            type_: "BAD_EVENT".to_string(),
+                            sql: Some(format!("{e:?}")),
+                        };
+                        rw.write(&skip_event)?;
+                    }
 
                     // 尝试切换到下一个文件
                     if cross_file {
@@ -736,6 +833,12 @@ impl<'a> Runner<'a> {
         opening_binlog: &str,
     ) -> Result<Option<Job>, PipelineError> {
         let (trx_id, status) = self.trx.feed(&ev);
+        if self.is_dry() {
+            if matches!(status, TrxStatus::Commit) {
+                self.dry_committed_trx += 1;
+            }
+            self.dry_last = Some((ev.binlog.clone(), ev.end_pos));
+        }
         // P3 T4 repl 水位登记：Commit/Rollback 事件（Xid / COMMIT /
         // ROLLBACK / autocommit DDL）派发时刻的 self.seq = 该事务（及其前）
         // 全部 job 的 seq 上界；binlog 兜底 opening_binlog（源不变式恒非空，
@@ -778,7 +881,7 @@ impl<'a> Runner<'a> {
                             type_: "Query".to_string(),
                             sql: Some(sql.clone()),
                         };
-                        let _ = writer.write(&skip_event); // Best effort - don't fail pipeline
+                        writer.write(&skip_event)?;
                     }
                 }
             }
@@ -841,6 +944,7 @@ impl<'a> Runner<'a> {
                     trx_id,
                     schema,
                     status,
+                    tz_offset_secs: self.cfg.time_zone.local_minus_utc(),
                 };
                 self.seq += 1;
                 self.summary.events += 1;
@@ -956,6 +1060,13 @@ impl<'a> Runner<'a> {
                             agg.feed(&ev)?;
                         }
                         Out::Sql(_) => {}
+                    }
+                }
+            }
+            Emitter::Dry => {
+                for o in &outs {
+                    if let Out::Fact(f) = o {
+                        self.summary.statements += f.rows;
                     }
                 }
             }

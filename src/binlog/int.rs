@@ -126,17 +126,25 @@ pub fn decode_float(buf: &[u8], pos: &mut usize, tp: u8) -> Result<ColumnValue, 
     match tp {
         tp::FLOAT => {
             let s = buf.get(*pos..*pos + 4).ok_or(BinlogError::TooShort)?;
+            let v = f32::from_le_bytes(s.try_into().unwrap());
+            if !v.is_finite() {
+                return Err(BinlogError::InvalidData(format!(
+                    "non-finite FLOAT value ({v}) cannot be rendered as SQL literal"
+                )));
+            }
             *pos += 4;
-            Ok(ColumnValue::Double(
-                f32::from_le_bytes(s.try_into().unwrap()).to_string(),
-            ))
+            Ok(ColumnValue::Double(v.to_string()))
         }
         tp::DOUBLE => {
             let s = buf.get(*pos..*pos + 8).ok_or(BinlogError::TooShort)?;
+            let v = f64::from_le_bytes(s.try_into().unwrap());
+            if !v.is_finite() {
+                return Err(BinlogError::InvalidData(format!(
+                    "non-finite DOUBLE value ({v}) cannot be rendered as SQL literal"
+                )));
+            }
             *pos += 8;
-            Ok(ColumnValue::Double(
-                f64::from_le_bytes(s.try_into().unwrap()).to_string(),
-            ))
+            Ok(ColumnValue::Double(v.to_string()))
         }
         _ => Err(BinlogError::InvalidData(format!(
             "decode_float: unsupported column type {tp}"

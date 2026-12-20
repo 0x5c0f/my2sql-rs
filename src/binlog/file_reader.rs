@@ -43,12 +43,10 @@ use crate::pipeline::source::{EventSource, RawEvent, RawKind};
 /// binlog 文件魔数 `fe 'bin'`（go-mysql replication.BinLogFileHeader 同值）。
 pub const BINLOG_MAGIC: [u8; 4] = [0xfe, b'b', b'i', b'n'];
 
-/// 单事件字节上限（T14 Step-0 账载：header 谎报巨形 `event_size` 时
-/// `vec![0u8; body_len]` 预分配即 OOM）。MySQL 官方事件无此量级
-/// （max_allowed_packet 域 ≤1GB 且行事件分片）；取 2GiB（`1<<31`）为
-/// 「任何合法 binlog 事件都远小于此」的宽松天花板，超出 = 损坏/敌意 →
-/// InvalidData 硬错误，先于任何分配。
-pub const MAX_EVENT_SIZE: u32 = 1 << 31;
+/// 单事件字节上限，统一复用 [`crate::binlog::event::MAX_EVENT_SIZE`]（1 GiB，
+/// MySQL `max_log_event_size` 口径）——与 header 解析侧同一常量，避免两处
+/// 同名不同值（旧值 2GiB vs event.rs 4MiB 的分歧曾是 5MiB 合法事件被拒的根因）。
+pub const MAX_EVENT_SIZE: u32 = crate::binlog::event::MAX_EVENT_SIZE;
 
 /// 文件事件源（单文件；rotate 只改名不切文件）。
 pub struct FileReader<R: Read + Seek> {

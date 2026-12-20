@@ -274,7 +274,7 @@ scp schema.json dev-server:/home/dev/project/
 
 #### `--time-zone <TZ>`
 
-**作用**：指定时区偏移，用于正确解析 binlog 中的 TIME/DATETIME 字段。
+**作用**：指定时区偏移，用于事件时间/文件名/注释渲染，以及 **TIMESTAMP / TIMESTAMP(6) 列值** 的还原（binlog 存 UTC epoch，按所设时区换算为本地墙钟时间）。DATETIME/DATE/TIME 字面量不受影响。
 
 **默认值**：`+00:00` (UTC)
 
@@ -597,7 +597,7 @@ cat skip_events.jsonl
 # 先看能恢复多少
 ./my2sql-rs flashback --binlog-dir ./binlogs --dry-run
 
-# 输出：Recovery rate: 95.5%
+# 输出（stdout，JSON）：recovery_rate / total_transactions / recoverable_transactions / skipped_events / estimated_rows_affected 等，无需 --output-dir
 # 确认后再实际执行
 ./my2sql-rs flashback --binlog-dir ./binlogs --output-dir ./recovery
 ```
