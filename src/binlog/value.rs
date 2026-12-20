@@ -35,10 +35,9 @@
 //!   出现，简报「micro*1e6」猜测不成立）、TIME=3B LE `HHMMSS`（hour 可达
 //!   838）。按 go-mysql 分支实现；V1 事件仅 5.5 及以下产生（D6 不支持），
 //!   保留为尽职实现。
-//! - TIMESTAMP 零值（秒=0）：go-mysql `formatZeroTime` 输出
-//!   "0000-00-00 00:00:00"，T6 控制器裁定改判为 epoch+tz（1970-01-01）；
-//!   本模块旧 TIMESTAMP 分支沿用同一裁定，保持 V1/V2 行为一致（T15 白名单
-//!   已含该条）。
+//! - TIMESTAMP 零值（秒=0）：与 go-mysql `formatZeroTime` 一致输出
+//!   "0000-00-00 00:00:00"（旧裁定 epoch+tz 已撤销：1970-01-01 在 MySQL 8
+//!   默认严格 sql_mode 下重放 ERROR 1292；V1/V2 两分支同口径）。
 //! - 未知/不支持类型码：go-mysql default 分支返回 error（无法知道列宽，
 //!   行同步必断）——本侧同口径返回 `InvalidData` + `tracing::warn!`，
 //!   **不**做 Bytes 兜底（简报「兜底 unknown→Bytes」仅对宽度可知类型安全，
@@ -470,13 +469,13 @@ mod tests {
             ),
             s("2020-07-16 10:44:09")
         );
-        // 零值：T6 裁定同口径 → epoch（go-mysql formatZeroTime 差异见模块注释）
+        // 零值：与 V2 同口径 → 零日期（不是 epoch；严格 sql_mode 重放安全）
         assert_eq!(
             dv(
                 &[0, 0, 0, 0],
                 &ColCtx::new(tp::TIMESTAMP, 0, &sc("timestamp"))
             ),
-            s("1970-01-01 00:00:00")
+            s("0000-00-00 00:00:00")
         );
     }
 

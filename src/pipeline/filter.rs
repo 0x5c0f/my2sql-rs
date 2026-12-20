@@ -42,7 +42,7 @@ fn pos_cmp(name: &str, pos: u32, bound: (&str, u32)) -> Ordering {
 /// 整数序修正之。空名特例照抄（双空=等、空<非空、非空>空）。
 /// 与 go-mysql 的一处有意偏差：非数字后缀上游 `panic`（position.go:66-68），
 /// 本层按无 `.` 分支同款回退 `(整名, 0)`（D5 立场：敌意输入报错/降级，不 panic）。
-fn binlog_name_cmp(a: &str, b: &str) -> Ordering {
+pub(crate) fn binlog_name_cmp(a: &str, b: &str) -> Ordering {
     if a.is_empty() || b.is_empty() {
         return match (a.is_empty(), b.is_empty()) {
             (true, true) => Ordering::Equal,

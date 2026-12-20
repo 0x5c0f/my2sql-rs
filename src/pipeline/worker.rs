@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::binlog::error::BinlogError;
-use crate::binlog::rows::{RowsKind, decode_rows};
+use crate::binlog::rows::{RowsKind, decode_rows_tz};
 use crate::metadata::schema::TableSchema;
 use crate::pipeline::source::{RawEvent, RawKind, TrxStatus};
 use crate::sqlopen::SqlError;
@@ -61,6 +61,8 @@ pub struct Job {
     pub trx_id: u64,
     pub schema: Arc<TableSchema>,
     pub status: TrxStatus,
+    /// `--time-zone` 相对 UTC 的偏移秒数（TIMESTAMP 列值解码用）
+    pub tz_offset_secs: i32,
 }
 
 /// worker→dispatcher 回流的统一载荷（P2 T4 简报钉死）：SQL 组（to-sql/
@@ -101,7 +103,14 @@ pub fn build_groups(job: &Job, builder: &DmlBuilder) -> Result<Vec<SqlGroup>, Sq
     let tm = job.ev.tm.as_deref().ok_or::<SqlError>(
         BinlogError::InvalidData("rows event without table_map".into()).into(),
     )?;
-    let rows = decode_rows(&job.ev.body, tm, &job.schema, *kind, *v2)?;
+    let rows = decode_rows_tz(
+        &job.ev.body,
+        tm,
+        &job.schema,
+        *kind,
+        *v2,
+        job.tz_offset_secs,
+    )?;
     // P2 T3：统一分派入口（ToSql 下与旧三臂逐字节等价；Flashback 下
     // Write↔Delete 互换 + 逆向 UPDATE，T1 硬规则错误原样上抛）。
     let sqls = builder.dml_for(*kind, tm, &job.schema, &rows)?;
@@ -132,7 +141,14 @@ pub fn build_out_stats(job: &Job) -> Result<Vec<Out>, SqlError> {
             let tm = job.ev.tm.as_deref().ok_or::<SqlError>(
                 BinlogError::InvalidData("rows event without table_map".into()).into(),
             )?;
-            let rows = decode_rows(&job.ev.body, tm, &job.schema, *kind, *v2)?;
+            let rows = decode_rows_tz(
+                &job.ev.body,
+                tm,
+                &job.schema,
+                *kind,
+                *v2,
+                job.tz_offset_secs,
+            )?;
             Ok(vec![Out::Fact(StatFact {
                 binlog: job.ev.binlog.clone(),
                 start_pos: job.ev.start_pos,
@@ -327,6 +343,7 @@ mod tests {
             trx_id: 3,
             schema: Arc::new(schema1()),
             status: TrxStatus::Process,
+            tz_offset_secs: 0,
         }
     }
 

@@ -51,16 +51,20 @@ pub fn datetime_str(ts: u32, tz: FixedOffset) -> String {
 /// ——extra-info 注释与反引号 SQL 文本仍消费原始值（净化只发生在拼 PathBuf
 /// 这一处）。与上游 my2sql 的有意偏差：上游同款插值可越界写（挂账 T15）。
 fn sanitize_for_path(s: &str) -> std::borrow::Cow<'_, str> {
-    if s != ".." && !s.contains(['/', '\\', '\0']) {
+    if s != ".." && !s.contains(['/', '\\', '\0', '<', '>', ':', '"', '|', '?', '*']) {
         return std::borrow::Cow::Borrowed(s);
     }
+    // 替换字符必须跨平台合法：Win32 保留字符含 `?`（InvalidFilename 123），
+    // 旧值 `?` 在 Windows 上自造了不可创建的文件名（真机红测根因）→ 用 `_`。
     if s == ".." {
-        return std::borrow::Cow::Borrowed("?");
+        return std::borrow::Cow::Borrowed("_");
     }
     std::borrow::Cow::Owned(
         s.chars()
             .map(|c| match c {
-                '/' | '\\' | '\0' => '?',
+                '/' | '\\' | '\0' => '_',
+                // 其余 Win32 非法字符一并归一，避免敌意表名触发落盘失败
+                '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
                 _ => c,
             })
             .collect(),
@@ -419,10 +423,25 @@ mod tests {
         assert_eq!(p.parent(), Some(d), "穿越名不得逃出目录: {p:?}");
         // `..` 独立段
         let p = path_for(d, "to_sql", "mysql-bin.000003", "..", "x", true);
-        assert_eq!(p, PathBuf::from("/out/to_sql.?.x.3.sql"));
+        assert_eq!(p, PathBuf::from("/out/to_sql._.x.3.sql"));
         // 反斜杠（Windows 形）与 NUL
         let p = path_for(d, "to_sql", "mysql-bin.000003", "a\\b", "c\0d", true);
-        assert_eq!(p, PathBuf::from("/out/to_sql.a?b.c?d.3.sql"));
+        assert_eq!(p, PathBuf::from("/out/to_sql.a_b.c_d.3.sql"));
+        // 净化结果不得含 Win32 保留字符（`?` 曾致 Windows InvalidFilename）
+        let p = path_for(
+            d,
+            "to_sql",
+            "mysql-bin.000003",
+            "a:b*c?d",
+            "x<y>z\"w|",
+            true,
+        );
+        let f = p.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(
+            !f.chars()
+                .any(|c| matches!(c, '?' | '<' | '>' | ':' | '"' | '|' | '*' | '/' | '\\')),
+            "{f}"
+        );
         // 净化后的 file_name 不含任何路径分隔符/裸 `..` 段
         let p = path_for(
             d,

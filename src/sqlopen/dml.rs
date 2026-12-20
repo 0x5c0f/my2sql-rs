@@ -276,12 +276,26 @@ impl DmlBuilder {
     }
 
     /// WHERE 单项：NULL → `col IS NULL`（镜像 expression.go:441-447），否则 `col=lit`。
+    /// FLOAT 列：MySQL FLOAT 只有约 7 位有效数字，`WHERE f=0.1` 的 0.1 是 DECIMAL，
+    /// 比较时 FLOAT 升为 DOUBLE 0.10000000149… 恒不相等（MySQL 手册 B.3.4.7）——
+    /// 无键表按全列定位时会把 UPDATE/DELETE/回滚 UPDATE 变成静默 no-op。
+    /// 修复：把解码得到的 f32 文本还原为 f32 再按 f64 精确十进制渲染（`0.1` →
+    /// `0.10000000149011612`）——FLOAT 列比较时升 double 恰为该位值，四版本
+    /// （5.6/5.7/8.0/8.4）实测均精确命中。不能用 `CAST(... AS FLOAT)`：该语法
+    /// 8.0.17+ 才支持，5.6/5.7 直接 1064。INSERT/SET 值渲染不受影响。
     fn cond(&self, p: &Plan, ord: usize, v: &ColumnValue) -> Result<String, SqlError> {
-        let ident = quote_ident(&p.schema.cols[ord].name);
+        let col = &p.schema.cols[ord];
+        let ident = quote_ident(&col.name);
         if matches!(v, ColumnValue::Null) {
             // 权威：Eq 对 NULL 右值改用 ` IS ` 算子（sqlbuilder 输出 `col IS null`），
             // 绝不 `col = null`（恒假、行不可定位）。本层大写 NULL。
             Ok(format!("{ident} IS NULL"))
+        } else if col.type_name.eq_ignore_ascii_case("float")
+            && let ColumnValue::Double(s) = v
+            && let Ok(f) = s.parse::<f32>()
+            && f.is_finite()
+        {
+            Ok(format!("{ident}={}", f64::from(f)))
         } else {
             Ok(format!("{ident}={}", encode_value(v)?))
         }
@@ -399,8 +413,16 @@ impl DmlBuilder {
             ))
             .into());
         }
-        let mut out = Vec::with_capacity(rows.len() / 2);
-        for pair in rows.chunks_exact(2) {
+        let (pairs, rem) = rows.as_chunks::<2>();
+        if !rem.is_empty() {
+            return Err(BinlogError::InvalidData(format!(
+                "update rows length {} is not a before/after pair count",
+                rows.len()
+            ))
+            .into());
+        }
+        let mut out = Vec::with_capacity(pairs.len());
+        for pair in pairs {
             let (before, after) = (&pair[0], &pair[1]);
             // P2 反转：SET/WHERE 镜像取位（回滚 = 用旧镜像值覆写、按新镜像
             // 行定位）；正向路径的 (after, before) 与 P1 完全一致。
@@ -881,6 +903,44 @@ mod tests {
             DmlBuilder::new(SqlOpts::default())
                 .inserts(&tm(4), &schema3(), &rows)
                 .is_ok()
+        );
+    }
+
+    /// 审计修复：FLOAT 列等值定位用 f32→f64 精确十进制（5.6/5.7 无 CAST AS FLOAT，
+    /// 8.0+/8.4 实测该字面量同样精确命中；`f=0.1` 四版本均 0 行）。
+    #[test]
+    fn where_float_column_uses_widened_exact_literal() {
+        let b = DmlBuilder::new(SqlOpts::default());
+        let s = TableSchema {
+            db: "db".into(),
+            table: "t".into(),
+            cols: vec![
+                SchemaCol {
+                    name: "f".into(),
+                    type_name: "float".into(),
+                    unsigned: false,
+                },
+                SchemaCol {
+                    name: "s".into(),
+                    type_name: "varchar".into(),
+                    unsigned: false,
+                },
+            ],
+            pk: vec![],
+            uks: vec![],
+        };
+        let rows = [row(&[ColumnValue::Double("0.1".into()), sv("v")])];
+        assert_eq!(
+            b.deletes(&tm(2), &s, &rows).unwrap()[0],
+            "DELETE FROM `db`.`t` WHERE `f`=0.10000000149011612 AND `s`='v';"
+        );
+        // 非 float 列形态不变
+        let rows2 = [row(&[ColumnValue::Double("0.1".into()), sv("v")])];
+        let mut s2 = s.clone();
+        s2.cols[0].type_name = "double".into();
+        assert_eq!(
+            b.deletes(&tm(2), &s2, &rows2).unwrap()[0],
+            "DELETE FROM `db`.`t` WHERE `f`=0.1 AND `s`='v';"
         );
     }
 

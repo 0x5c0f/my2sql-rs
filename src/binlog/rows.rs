@@ -120,6 +120,20 @@ pub fn decode_rows(
     kind: RowsKind,
     v2: bool,
 ) -> Result<Vec<Row>, BinlogError> {
+    decode_rows_tz(body, tm, schema, kind, v2, 0)
+}
+
+/// [`decode_rows`] 的时区扩展入口：`tz_offset_secs` 为会话时区相对 UTC 的
+/// 偏移（秒），作用于 TIMESTAMP/TIMESTAMP2/TIMESTAMP_V1 列值（UTC epoch →
+/// 本地墙钟文本）。`--time-zone` 的列值还原经此接线；0 = UTC。
+pub fn decode_rows_tz(
+    body: &[u8],
+    tm: &TableMapEvent,
+    schema: &TableSchema,
+    kind: RowsKind,
+    v2: bool,
+    tz_offset_secs: i32,
+) -> Result<Vec<Row>, BinlogError> {
     let mut pos = 0usize;
     // ---- table_id 6B LE + flags 2B ----
     if body.len() < 8 {
@@ -186,9 +200,25 @@ pub fn decode_rows(
     let dropped = dropped_col();
     let mut rows = Vec::new();
     while pos < body.len() {
-        rows.push(decode_image(body, &mut pos, &bm1, tm, schema, &dropped)?);
+        rows.push(decode_image(
+            body,
+            &mut pos,
+            &bm1,
+            tm,
+            schema,
+            &dropped,
+            tz_offset_secs,
+        )?);
         if let Some(bm) = &bm2 {
-            rows.push(decode_image(body, &mut pos, bm, tm, schema, &dropped)?);
+            rows.push(decode_image(
+                body,
+                &mut pos,
+                bm,
+                tm,
+                schema,
+                &dropped,
+                tz_offset_secs,
+            )?);
         }
     }
     Ok(rows)
@@ -204,6 +234,7 @@ fn decode_image(
     tm: &TableMapEvent,
     schema: &TableSchema,
     dropped: &SchemaCol,
+    tz_offset_secs: i32,
 ) -> Result<Row, BinlogError> {
     let n = tm.n_cols;
     let present = (0..n).filter(|&i| bit_at(present_bits, i)).count();
@@ -244,7 +275,7 @@ fn decode_image(
                 tp,
                 meta,
                 schema: sc,
-                tz_offset_secs: 0, // 本层无时区语义；T14 扩展接缝（见模块注释）
+                tz_offset_secs, // --time-zone 接线：TIMESTAMP 族按会话偏移还原
             },
         )?);
     }
@@ -990,6 +1021,37 @@ mod tests {
     /// P1 首个「真实 8.0 binlog 全链路行解码」测试：capture_8.0_minimal 的
     /// 26 列 probe 表单行 INSERT（task-9 报告逐列字节账 2186B），
     /// 断言值与 T5-T9 各模块真机 fixture 结论逐列一致。
+    /// `--time-zone` 接线：同一 TIMESTAMP2 字节按偏移不同输出本地/UTC 文本。
+    #[test]
+    fn decode_rows_tz_applies_offset_to_timestamp2() {
+        use crate::binlog::field_types as tp;
+        let tm = TableMapEvent {
+            table_id: 9,
+            schema: "t10".into(),
+            table: "ts".into(),
+            n_cols: 1,
+            column_type: vec![tp::TIMESTAMP2],
+            column_meta: vec![0],
+            null_bits: vec![0],
+            charset: vec![],
+        };
+        let sc = TableSchema {
+            db: "t10".into(),
+            table: "ts".into(),
+            cols: vec![scol("ts", "timestamp")],
+            pk: vec![],
+            uks: vec![],
+        };
+        // 行镜像：null 位图 1B(0) + 4B 大端秒 0x5F102F79 = 2020-07-16 10:44:09 UTC
+        let mut r = vec![0x00u8];
+        r.extend_from_slice(&0x5F10_2F79u32.to_be_bytes());
+        let body = body_v2(9, &[], 1, &[&[0x01]], &[&r]);
+        let utc = decode_rows_tz(&body, &tm, &sc, RowsKind::Write, true, 0).unwrap();
+        let cst = decode_rows_tz(&body, &tm, &sc, RowsKind::Write, true, 8 * 3600).unwrap();
+        assert_eq!(utc[0].cols, vec![sv("2020-07-16 10:44:09")]);
+        assert_eq!(cst[0].cols, vec![sv("2020-07-16 18:44:09")]);
+    }
+
     #[test]
     fn fixture_8_0_minimal_26col_row_end_to_end() {
         let events = walk_events(&fixture("capture_8.0_minimal/mysql-bin.000003"));

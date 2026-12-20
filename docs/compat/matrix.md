@@ -200,3 +200,28 @@ VER=8.0 WORK_TYPE=stats bash tools/run-difftest.sh     # 单跑 stats 冒烟
 PROBE_ONLY=1 bash tools/compat-matrix.sh               # 单跑 8.4 探针（不碰全量 tsv）
 REPL_ONLY=1 VERSIONS="8.0" bash tools/compat-matrix.sh # 单跑 repl 族（结果落独立 tsv，最终记录仍以全量跑为准）
 ```
+
+---
+
+## 2026-12-20 修复后四版本真机复验（分支 fix/live-audit-p0）
+
+环境：本机 WSL2 新子系统内 MySQL 5.6.51 / 5.7.44 / 8.0.46（apt）/ 8.4.13（docker 镜像
+docker.m.daocloud.io/library/mysql），均 ROW + binlog_row_image=FULL + CRC32 + time_zone=+08:00
+（8.0/8.4 另开 binlog_row_metadata=FULL；5.6/5.7 无该变量，走 legacy charset metadata）。
+同一 7 阶段场景（含 5MB 单行 LONGBLOB、TIMESTAMP 零值、空 BLOB、无键 FLOAT 表、ROLLBACK、
+DDL 加列漂移；5.6/5.7 的 JSON 列以 LONGTEXT 替代、utf8mb4_general_ci）。
+
+| 版本 | to-sql 全区间 | 重放 vs S6 快照 | flashback 降序重放 vs S1 | dry-run | stats |
+|---|---|---|---|---|---|
+| 5.6.51 | exit 0，19 事件 / 21 语句 / 6 文件 | 逐行 IDENTICAL | 14 语句，IDENTICAL | 真实 JSON，rate=100.0 | rows=21 skipped=0 |
+| 5.7.44 | exit 0，19 / 21 / 6 | 逐行 IDENTICAL | 14，IDENTICAL | 真实 JSON | rows=21 |
+| 8.0.46 | exit 0，19 / 21 / 7 | 逐行 IDENTICAL | 14，IDENTICAL | 真实 JSON | rows=21 |
+| 8.4.13 | exit 0，19 / 21 / 6 | 逐行 IDENTICAL | 14，IDENTICAL | 真实 JSON | rows=21 |
+
+版本差异要点：
+- FDE 结束位点不同：5.6=120 / 5.7=154 / 8.0=157 / 8.4=158（脚本按 SHOW MASTER/BINARY LOG STATUS 动态取起始位点，不可写死 157）。
+- `CAST(expr AS FLOAT)` 仅 8.0.17+ 支持（5.6/5.7 报 1064）→ 修复后的 FLOAT WHERE 用
+  f32→f64 精确十进制字面量（如 `0.10000000149011612`），四版本实测均精确命中 1 行。
+- 8.4 移除 `RESET MASTER` / `SHOW MASTER STATUS`（改 `RESET BINARY LOGS AND GTIDS` /
+  `SHOW BINARY LOG STATUS`）；这是运维脚本差异，不影响本工具读取 binlog。
+- 5.6/5.7 无 JSON 类型、无 binlog_row_metadata 变量；8.0/8.4 的 TABLE_MAP 走 optional metadata TLV（已消费）。

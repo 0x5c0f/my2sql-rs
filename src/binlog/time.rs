@@ -13,8 +13,8 @@
 //!   `TIMEF_INT_OFS`，DATE 无任何 bias）。
 //! - TIMESTAMP2 增加 `tz_offset_secs` 参数（简报签名无法换算会话时区；
 //!   上游 my2sql 将 UTC 秒换算到 --time-zone，本层保持 chrono-free）。
-//! - 秒=0 的 TIMESTAMP2 按控制器裁定输出 `1970-01-01 00:00:00`（+tz），
-//!   而非 go-mysql 的 `formatZeroTime` 零值特例（裁定优先，见报告）。
+//! - 秒=0 的 TIMESTAMP/TIMESTAMP2 输出 MySQL 零值 `0000-00-00 00:00:00`（+fsp
+//!   位小数），而非 epoch 1970-01-01（后者在严格 sql_mode 下重放 ERROR 1292）。
 
 use super::error::BinlogError;
 
@@ -117,8 +117,8 @@ pub fn decode_datetime2(buf: &[u8], pos: &mut usize, fsp: u8) -> Result<String, 
 
 /// TIMESTAMP2：`4 + (fsp+1)/2` 字节大端（4B 无符号 UTC 秒 + 小数段），
 /// 输出按 `秒 + tz_offset_secs` 手工换算的本地时间文本（不依赖 chrono）。
-/// 秒=0 不再走 go-mysql 零值特例，按控制器裁定输出 `1970-01-01 00:00:00`
-/// （+tz）。fsp>0 恒输出 fsp 位小数。
+/// 秒=0 是 MySQL 零值 `0000-00-00 00:00:00`（不是 1970-01-01，tz 不改变零值）。
+/// fsp>0 恒输出 fsp 位小数。
 pub fn decode_timestamp2(
     buf: &[u8],
     pos: &mut usize,
@@ -131,10 +131,15 @@ pub fn decode_timestamp2(
     let sec = be_uint(&s[..4]) as i64;
     let usec = frac_usec(fsp, &s[4..]);
     *pos += nb;
-    // 控制器裁定：秒=0 不再走 go-mysql 的 formatZeroTime 特例，统一按
-    // UTC 秒 + 会话时区偏移做历法换算（1970-01-01 00:00:00 + tz）。
-    let (y, mo, d, h, mi, se) = civil_from_epoch_secs(sec + tz_offset_secs as i64);
-    let text = format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}");
+    // TIMESTAMP 合法 UTC 范围自 1970-01-01 00:00:01 起：秒=0 只可能是 MySQL 的
+    // 零值 '0000-00-00 00:00:00'（非 epoch 1970-01-01）。输出零日期字面量，
+    // 避免严格 sql_mode 下重放 ERROR 1292 整文件中断。
+    let text = if sec == 0 {
+        "0000-00-00 00:00:00".to_string()
+    } else {
+        let (y, mo, d, h, mi, se) = civil_from_epoch_secs(sec + tz_offset_secs as i64);
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}")
+    };
     Ok(if fsp > 0 {
         format!("{text}{}", frac_text(usec, fsp))
     } else {
@@ -155,6 +160,9 @@ pub fn decode_timestamp_v1(
     let s = buf.get(*pos..*pos + 4).ok_or(BinlogError::TooShort)?;
     let sec = u32::from_le_bytes(s.try_into().unwrap()) as i64;
     *pos += 4;
+    if sec == 0 {
+        return Ok("0000-00-00 00:00:00".to_string());
+    }
     let (y, mo, d, h, mi, se) = civil_from_epoch_secs(sec + tz_offset_secs as i64);
     Ok(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}"))
 }
@@ -202,8 +210,7 @@ pub fn decode_time2(buf: &[u8], pos: &mut usize, fsp: u8) -> Result<String, Binl
     }
     let mut int_part = be_uint(&s[..3]) as i64 - TIMEF_INT_OFS;
     let mut frac = 0i64;
-    let tmp;
-    match fsp {
+    let tmp = match fsp {
         1 | 2 => {
             frac = s[3] as i64;
             if int_part < 0 && frac != 0 {
@@ -211,7 +218,7 @@ pub fn decode_time2(buf: &[u8], pos: &mut usize, fsp: u8) -> Result<String, Binl
                 int_part += 1;
                 frac -= 0x100;
             }
-            tmp = (int_part << 24) + frac * 10_000;
+            (int_part << 24) + frac * 10_000
         }
         3 | 4 => {
             frac = be_uint(&s[3..5]) as i64;
@@ -219,12 +226,10 @@ pub fn decode_time2(buf: &[u8], pos: &mut usize, fsp: u8) -> Result<String, Binl
                 int_part += 1;
                 frac -= 0x1_0000;
             }
-            tmp = (int_part << 24) + frac * 100;
+            (int_part << 24) + frac * 100
         }
-        _ => {
-            tmp = int_part << 24;
-        }
-    }
+        _ => int_part << 24,
+    };
     if int_part == 0 && frac == 0 {
         return Ok("00:00:00".to_string());
     }
@@ -368,12 +373,18 @@ mod tests {
     // ---- TIMESTAMP2 ----
 
     #[test]
-    fn timestamp2_epoch_zero_per_ruling() {
-        // 裁定指定：秒=0 + tz_offset=0 → 1970-01-01 00:00:00；+08:00 → 08:00:00
-        assert_eq!(dts(&[0x00, 0x00, 0x00, 0x00], 0, 0), "1970-01-01 00:00:00");
+    fn timestamp2_zero_is_zero_date_not_epoch() {
+        // TIMESTAMP 合法 UTC 范围自 1970-01-01 00:00:01 起；秒=0 只能是 MySQL 零值
+        // '0000-00-00 00:00:00'（与 go-mysql formatZeroTime 一致；tz 不改变零值）。
+        assert_eq!(dts(&[0x00, 0x00, 0x00, 0x00], 0, 0), "0000-00-00 00:00:00");
         assert_eq!(
             dts(&[0x00, 0x00, 0x00, 0x00], 0, 8 * 3600),
-            "1970-01-01 08:00:00"
+            "0000-00-00 00:00:00"
+        );
+        // fsp>0 补零小数位
+        assert_eq!(
+            dts(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 3, 0),
+            "0000-00-00 00:00:00.000"
         );
     }
 

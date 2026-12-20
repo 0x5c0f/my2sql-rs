@@ -4,7 +4,7 @@
 //! Only reports skips - does NOT generate reverse SQL (out of scope)
 
 use serde::Serialize;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 
 #[derive(Serialize)]
@@ -22,8 +22,10 @@ pub struct JsonlReporter {
 }
 
 impl JsonlReporter {
+    /// 追加打开（O_APPEND）：同一路径多次运行的审计记录必须保留，
+    /// 旧实现 `File::create` 会截断已有内容（文档承诺「自动追加，不覆盖」）。
     pub fn new(path: &str) -> Result<Self, std::io::Error> {
-        let file = File::create(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             writer: BufWriter::new(file),
         })

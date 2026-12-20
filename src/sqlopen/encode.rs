@@ -55,8 +55,12 @@ pub fn quote_ident(s: &str) -> String {
     out
 }
 
-/// 大写 `0xHEX` 字面量（`Bytes` 与非法 UTF-8 降级共用）。
+/// 大写十六进制字面量（`Bytes` 与非法 UTF-8 降级共用）。
+/// 空字节串用 `X''`（MySQL 空十六进制串的唯一合法写法；裸 `0x` 会触发 1064/1054）。
 fn hex_literal(data: &[u8]) -> String {
+    if data.is_empty() {
+        return "X''".to_string();
+    }
     let mut out = String::with_capacity(2 + data.len() * 2);
     out.push_str("0x");
     for b in data {
@@ -200,7 +204,8 @@ mod tests {
     fn bytes_to_uppercase_hex_literal() {
         assert_eq!(enc(&ColumnValue::Bytes(vec![0xFF, 0x00])), "0xFF00");
         assert_eq!(enc(&ColumnValue::Bytes(vec![0x0a, 0x1B, 0x7F])), "0x0A1B7F");
-        assert_eq!(enc(&ColumnValue::Bytes(vec![])), "0x");
+        // 空字节串必须是合法字面量 X''（0x 空串在 MySQL 报错；真机恢复脚本曾被它整文件中断）
+        assert_eq!(enc(&ColumnValue::Bytes(vec![])), "X''");
     }
 
     /// D3 值保真证明：非法 UTF-8 的 Str（decode 链路上被 utf8_safe 降为

@@ -51,7 +51,8 @@ pub struct Cli {
 pub enum Command {
     /// 解析 binlog 并输出还原 SQL（一期核心子命令）
     ToSql(ToSqlArgs),
-    /// 反向生成回滚 SQL（flashback：INSERT↔DELETE 翻转、UPDATE 反写；回滚脚本宁缺毋漏）
+    /// 反向生成回滚 SQL（flashback：INSERT↔DELETE 翻转、UPDATE 反写；回滚脚本宁缺毋漏；
+    /// 产出按 binlog 文件名升序，重放回滚须降序）
     Flashback(FlashbackArgs),
     /// binlog 统计分析：输出 binlog_status.txt / biglong_trx.txt 报表，不生成 SQL
     Stats(StatsArgs),
@@ -102,7 +103,7 @@ pub struct CommonArgs {
     /// 表结构来源：mysql://user:pass@host:port
     #[arg(long)]
     pub uri: Option<String>,
-    /// 表结构来源：离线 schema 文件（mysqldump --no-data）
+    /// 表结构来源：离线 schema JSON 文件（由 --schema-dump 导出；非 mysqldump 文本）
     #[arg(long)]
     pub schema_file: Option<PathBuf>,
     /// 解析完成后把表结构导出到该文件
@@ -114,7 +115,7 @@ pub struct CommonArgs {
     /// 每张表一个输出文件
     #[arg(long)]
     pub file_per_table: bool,
-    /// binlog 时间戳解释时区，如 +08:00 或 SYSTEM
+    /// binlog 事件时间与 TIMESTAMP 列值换算时区，如 +08:00 或 SYSTEM（默认 UTC）
     #[arg(long)]
     pub time_zone: Option<String>,
     /// 并行线程数
@@ -158,9 +159,8 @@ pub struct ToSqlArgs {
     /// 输出到标准输出
     #[arg(long)]
     pub to_stdout: bool,
-    /// 逐事件错误策略（缺省 skip-bad-event = P1 robust-continue 行为不变；
-    /// `stop` 不适用正向模式，validate 即拒——急停语义为 flashback 专属，
-    /// stats 无本旗标）
+    /// 逐事件错误策略（缺省 skip-bad-event = best-effort 续跑；
+    /// `stop` = 首错即整跑失败（退出码 1）；stats 无本旗标）
     #[arg(long, value_enum, default_value_t = OnError::SkipBadEvent)]
     pub on_error: OnError,
 }
@@ -338,18 +338,9 @@ impl Config {
     /// （由调用方决定展示/退出——`from_args` 走 `exit(2)`，测试直接 `unwrap_err`）。
     /// P2 T5：由 `validate` 直重命名而来，全部既有调用点同步改名。
     pub fn validate_to_sql(args: ToSqlArgs) -> Result<Config, String> {
-        // to-sql 流水线恒 best-effort（spec §3.5：坏事件计数跳过，P1 字节面
-        // 由 e2e 守卫），Stop 无消费点——受理即静默无效，validate 期拒绝
-        // （P2 T5 review 裁定）。急停语义只由 **flashback** 提供：`--on-error`
-        // 旗标仅存在于 to-sql/flashback 两处参数面，stats 无该旗标
-        // （validate_stats 恒 SkipBadEvent），故措辞不得写 "stats"（P2 T9 收口）。
-        // 顺序注记：该拒绝在 build_common 之前发生，因此同时非法（如
-        // `--on-error stop` + 缺 `--binlog-dir`）时用户先看到本条错误。
-        if args.on_error == OnError::Stop {
-            return Err(
-                "--on-error stop is flashback-only; to-sql is best-effort by design".into(),
-            );
-        }
+        // `--on-error stop` 现由 to-sql 真实消费（逐事件/整文件首个错误即
+        // 整跑失败，退出码 1）；缺省 SkipBadEvent 仍为 best-effort 续跑，
+        // 且有任何跳过时 main 以退出码 3 标记「产物不完整」。
         let mut cfg = build_common(&args.common)?;
         apply_sql(&mut cfg, &args.sql);
         cfg.to_stdout = args.to_stdout;
@@ -438,6 +429,13 @@ impl Config {
             return Err(
                 "repl: --uri is required (live stream and schema both come from the master; \
                  --schema-file cannot replace it)"
+                    .into(),
+            );
+        }
+        if args.common.schema_file.is_some() {
+            return Err(
+                "repl: --schema-file is not supported (live stream is decoded against the \
+                 online schema from --uri; remove --schema-file)"
                     .into(),
             );
         }
@@ -555,6 +553,33 @@ fn build_common(args: &CommonArgs) -> Result<Config, String> {
                 args.start_pos
             ));
         }
+    }
+    // 逆序文件窗口（stop_file 早于 start_file）旧实现静默空跑 exit 0：
+    // 用与过滤器一致的整数序号比较提前拒绝。
+    if let Some(stop_file) = args.stop_file.as_deref()
+        && !args.start_file.is_empty()
+        && crate::pipeline::filter::binlog_name_cmp(stop_file, &args.start_file)
+            == std::cmp::Ordering::Less
+    {
+        return Err(format!(
+            "stop_file ({stop_file}) must not be earlier than start_file ({})",
+            args.start_file
+        ));
+    }
+    // 起始位点不得越过起始 binlog 文件实际长度（文件存在时校验；
+    // 旧行为：file 模式静默换起点产出部分恢复集）。
+    if !args.start_file.is_empty()
+        && args.start_pos > 4
+        && let Ok(md) = std::fs::metadata(args.binlog_dir.join(&args.start_file))
+        && md.is_file()
+        && args.start_pos as u64 > md.len()
+    {
+        return Err(format!(
+            "start_pos ({}) is beyond the end of {} ({} bytes)",
+            args.start_pos,
+            args.start_file,
+            md.len()
+        ));
     }
     Ok(Config {
         binlog_dir: args.binlog_dir.clone(),
@@ -748,14 +773,24 @@ mod tests {
             (WorkType::ToSql, OnError::SkipBadEvent)
         );
         assert!(c.keep_trx); // 无消费的中性默认
-        // Review 裁定（P2 T5 fix）：to-sql 流水线恒 best-effort（spec §3.5），
-        // Stop 在此无消费——受理即静默无效，validate 期直接拒绝。
-        let e = Config::validate_to_sql(args(&["--uri", "mysql://x@y", "--on-error", "stop"]))
+        // 审计修复：to-sql 现真实消费 --on-error stop（首错即整跑失败），
+        // 不再以「flashback-only」拒绝。
+        let c =
+            Config::validate_to_sql(args(&["--uri", "mysql://x@y", "--on-error", "stop"])).unwrap();
+        assert_eq!(c.on_error, OnError::Stop);
+        // 逆序 stop_file 与越界 start_pos 在校验期拒绝（start_file 默认 f.000001）
+        let e = Config::validate_to_sql(args(&["--uri", "mysql://x@y", "--stop-file", "f.000000"]))
             .unwrap_err();
-        assert!(e.contains("stop"), "{e}");
-        // T9 措辞收口：`--on-error` 旗标只存在于 to-sql/flashback 两处，stats 无
-        // 该旗标（`validate_stats` 恒 SkipBadEvent）→ 错误串须点名 flashback-only。
-        assert!(e.contains("flashback-only"), "{e}");
+        assert!(e.contains("stop_file"), "{e}");
+    }
+
+    #[test]
+    fn repl_rejects_schema_file_combo() {
+        // repl 只允许在线 schema（--uri）；--schema-file 不再被静默接受并与
+        // uri 并存（旧行为：离线 schema 压过在线 → 列错位/丢列）。
+        let e = Config::validate_repl(rargs(&["--uri", "mysql://x@y", "--schema-file", "/s"]))
+            .unwrap_err();
+        assert!(e.contains("schema-file"), "{e}");
     }
 
     /// 校验并归一化 `repl` 参数 → `Config`（P3 T1 红例，先测后实现）。
